@@ -1,0 +1,640 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, collection, addDoc, onSnapshot, doc, updateDoc, deleteDoc, setDoc, getDoc, query, enableIndexedDbPersistence, terminate, clearIndexedDbPersistence } from 'firebase/firestore';
+import { MessageCircle, Instagram, Calendar, Settings, ShoppingBag, Info, Trash2, Lock, Cake, ChevronDown, ChevronLeft, ChevronRight, Clock, X, CheckCircle2, AlertCircle, Sparkles, User, Gift, Users, PlusCircle, HelpCircle, WifiOff } from 'lucide-react';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'milktea-lady-app';
+
+// 嘗試啟用離線持久化儲存，這對於處理 [code=unavailable] 錯誤至關重要
+// 它允許 App 在無法連線時讀取快取資料
+const enablePersistence = async () => {
+  try {
+    await enableIndexedDbPersistence(db);
+    console.log("Firestore Persistence enabled");
+  } catch (err) {
+    if (err.code === 'failed-precondition') {
+      console.warn('Persistence failed: Multiple tabs open');
+    } else if (err.code === 'unimplemented') {
+      console.warn('Persistence not supported');
+    }
+  }
+};
+enablePersistence();
+
+const App = () => {
+  const [activeTab, setActiveTab] = useState('price');
+  const [user, setUser] = useState(null);
+  const [appointments, setAppointments] = useState([]);
+  const [closedDates, setClosedDates] = useState([]); 
+  const [openFaq, setOpenFaq] = useState(null);
+  const [connectionError, setConnectionError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  
+  // Admin State
+  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
+  const [adminPasswordInput, setAdminPasswordInput] = useState('');
+  const [currentViewDate, setCurrentViewDate] = useState(new Date());
+  const ADMIN_SECRET = "8888"; 
+
+  // Form State
+  const [name, setName] = useState('');
+  const [selectedDay, setSelectedDay] = useState('');
+  const [selectedTime, setSelectedTime] = useState('');
+  const [service, setService] = useState('');
+  const [removalService, setRemovalService] = useState('');
+  const [extendingNails, setExtendingNails] = useState('0');
+  const [isBirthday, setIsBirthday] = useState('no');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitStatus, setSubmitStatus] = useState('idle');
+  const [formError, setFormError] = useState('');
+
+  const LINE_ID = "@165aitzj";
+
+  // Auth Effect
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth error:", err);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // Data Sync Effect - 增加重試機制與錯誤過濾
+  useEffect(() => {
+    if (!user) return;
+    
+    let isMounted = true;
+    
+    // 1. 監聽預約資料
+    const qAppts = collection(db, 'artifacts', appId, 'public', 'data', 'appointments');
+    const unsubAppts = onSnapshot(qAppts, 
+      (snapshot) => {
+        if (!isMounted) return;
+        setAppointments(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+        setConnectionError(false);
+      }, 
+      (error) => {
+        console.error("Snapshot error:", error);
+        // 如果錯誤是 unavailable (連線失敗)，標記連線異常
+        if (error.code === 'unavailable' || error.message.includes('offline')) {
+          setConnectionError(true);
+          // 指數補償重試 (Exponential Backoff)
+          const timer = setTimeout(() => {
+            if (isMounted) setRetryCount(prev => prev + 1);
+          }, Math.min(16000, Math.pow(2, retryCount) * 1000));
+          return () => clearTimeout(timer);
+        }
+      }
+    );
+
+    // 2. 監聽行事曆配置
+    const configDoc = doc(db, 'artifacts', appId, 'public', 'data', 'config', 'calendar');
+    const unsubConfig = onSnapshot(configDoc, 
+      (docSnap) => {
+        if (!isMounted) return;
+        if (docSnap.exists()) {
+          setClosedDates(docSnap.data().closedDates || []);
+        } else {
+          // 初始化空配置
+          setDoc(configDoc, { closedDates: [] }).catch(() => {});
+        }
+      },
+      (error) => console.warn("Config loading skipped (offline/error)")
+    );
+
+    return () => { 
+      isMounted = false;
+      unsubAppts(); 
+      unsubConfig(); 
+    };
+  }, [user, retryCount]); // 當 retryCount 增加時重新訂閱
+
+  const toggleClosedDate = async (dateStr) => {
+    if (!isAdminAuthenticated) return;
+    try {
+      const newDates = closedDates.includes(dateStr) 
+        ? closedDates.filter(d => d !== dateStr) 
+        : [...closedDates, dateStr].sort();
+      
+      const configDoc = doc(db, 'artifacts', appId, 'public', 'data', 'config', 'calendar');
+      await setDoc(configDoc, { closedDates: newDates });
+    } catch (e) {
+      setFormError("無法同步休假資訊，請檢查連線");
+    }
+  };
+
+  const validateForm = () => {
+    if (!name.trim()) return "請填寫您的姓名";
+    if (!selectedDay) return "請選擇預約日期";
+    if (!selectedTime) return "請選擇預約時段";
+    if (!service) return "請選擇施作款式";
+    if (!removalService) return "請選擇卸甲選項";
+    return "";
+  };
+
+  const handleSubmitData = async (e) => {
+    e.preventDefault();
+    const error = validateForm();
+    if (error) {
+      setFormError(error);
+      return;
+    }
+    setFormError('');
+    setIsSubmitting(true);
+    
+    try {
+      const bookingData = {
+        userId: user.uid,
+        userName: name,
+        date: selectedDay,
+        time: selectedTime,
+        service: service,
+        removal: removalService,
+        extendingNails: extendingNails,
+        isBirthday: isBirthday,
+        status: 'pending',
+        createdAt: new Date().toISOString()
+      };
+      
+      // 在 Firestore 離線模式下，這會先寫入本地快取，待連線後自動同步
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'appointments'), bookingData);
+      setSubmitStatus('success');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      setFormError('暫時無法提交，資料已儲存於本地。若持續失敗請私訊 LINE。');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const getTimeOptions = () => {
+    if (!selectedDay) return [];
+    if (closedDates.includes(selectedDay)) return [];
+    const dateParts = selectedDay.split('-');
+    const dateObj = new Date(parseInt(dateParts[0]), parseInt(dateParts[1]) - 1, parseInt(dateParts[2]));
+    const dayOfWeek = dateObj.getDay(); 
+    // 平日晚上
+    if (dayOfWeek >= 1 && dayOfWeek <= 4) return ["19:00"]; 
+    // 週六整天
+    if (dayOfWeek === 6) return ["13:00", "17:00", "21:00"]; 
+    // 週日
+    if (dayOfWeek === 0) return ["13:00", "17:00"]; 
+    return []; 
+  };
+
+  const renderAdminCalendar = () => {
+    const year = currentViewDate.getFullYear();
+    const month = currentViewDate.getMonth();
+    const firstDay = new Date(year, month, 1).getDay();
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const days = [];
+    for (let i = 0; i < firstDay; i++) days.push(null);
+    for (let d = 1; d <= daysInMonth; d++) days.push(d);
+
+    return (
+      <div className="bg-[#fcfaf9] p-4 rounded-2xl border border-[#e8d5c8]">
+        <div className="flex justify-between items-center mb-4">
+          <button onClick={() => setCurrentViewDate(new Date(year, month - 1))}><ChevronLeft size={20}/></button>
+          <span className="font-bold text-sm">{year}年 {month + 1}月</span>
+          <button onClick={() => setCurrentViewDate(new Date(year, month + 1))}><ChevronRight size={20}/></button>
+        </div>
+        <div className="grid grid-cols-7 gap-1 text-center mb-2">
+          {['日', '一', '二', '三', '四', '五', '六'].map(w => <span key={w} className="text-[10px] text-[#a68e7d]">{w}</span>)}
+        </div>
+        <div className="grid grid-cols-7 gap-1">
+          {days.map((day, idx) => {
+            if (!day) return <div key={idx}></div>;
+            const dStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+            const isClosed = closedDates.includes(dStr);
+            const dayAppts = appointments.filter(a => a.date === dStr);
+            const hasAppt = dayAppts.length > 0;
+
+            return (
+              <button 
+                key={idx}
+                onClick={() => toggleClosedDate(dStr)}
+                className={`min-h-[50px] flex flex-col items-center justify-start py-1 text-[10px] rounded-lg transition-all border ${isClosed ? 'bg-[#ffeded] text-red-500 border-red-200' : hasAppt ? 'bg-[#fff8e6] text-[#b08d57] border-[#f0d9b5]' : 'bg-white text-[#5d4b3e] border-[#f3eae2]'}`}
+              >
+                <span>{day}</span>
+                {isClosed && <span className="text-[8px]">休</span>}
+                {!isClosed && hasAppt && (
+                  <div className="mt-1 flex flex-col gap-0.5 w-full px-0.5">
+                    {dayAppts.slice(0, 2).map((a, i) => (
+                      <span key={i} className="bg-white/80 rounded px-1 text-[7px] truncate border border-[#f0d9b5]">{a.userName}</span>
+                    ))}
+                  </div>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-[#f8f5f2] text-[#5d4b3e] pb-24 font-sans">
+      {/* 連線狀態提示 */}
+      {connectionError && (
+        <div className="bg-amber-500 text-white text-[10px] py-1.5 px-4 text-center sticky top-0 z-[60] flex items-center justify-center gap-2 shadow-md">
+          <WifiOff size={12}/> 
+          <span>目前處於離線/預約忙碌模式，您可以繼續瀏覽，提交後將在恢復連線時同步。</span>
+          <button onClick={() => setRetryCount(c => c + 1)} className="bg-white/20 px-2 py-0.5 rounded-md underline">重試連線</button>
+        </div>
+      )}
+
+      <header className="bg-white/90 backdrop-blur-md p-6 text-center sticky top-0 z-50 shadow-sm border-b border-[#e8d5c8]">
+        <h1 className="text-xl font-bold tracking-[0.2em] mb-1 text-[#5d4b3e]">MILKTEA.LADY_NAIL</h1>
+        <div className="flex justify-center gap-3 mt-4">
+          <div className="flex items-center gap-2 bg-[#06C755] text-white px-5 py-2.5 rounded-full text-[11px] font-bold shadow-sm">
+            <MessageCircle size={14}/> LINE: {LINE_ID}
+          </div>
+          <a href="https://www.instagram.com/milktea.lady_/" target="_blank" className="flex items-center gap-2 bg-[#d29b7c] text-white px-5 py-2.5 rounded-full text-[11px] font-bold shadow-lg active:scale-95 transition-all">
+            <Instagram size={14}/> Instagram
+          </a>
+        </div>
+      </header>
+
+      <nav className="sticky top-[135px] z-40 bg-[#e8d5c8]/95 backdrop-blur-sm flex px-2 pt-2 gap-1 border-b border-[#d7c4b7]">
+        {[
+          { id: 'price', label: '價目表', icon: ShoppingBag },
+          { id: 'notice', label: '預約須知', icon: Info },
+          { id: 'booking', label: '預約服務', icon: Calendar },
+          { id: 'admin', label: '管理後台', icon: Settings }
+        ].map(tab => (
+          <button 
+            key={tab.id} 
+            onClick={() => { setActiveTab(tab.id); setSubmitStatus('idle'); setFormError(''); }} 
+            className={`flex-1 flex flex-col items-center py-3 transition-all ${activeTab === tab.id ? 'text-[#5d4b3e] bg-[#f8f5f2] rounded-t-2xl font-bold shadow-sm' : 'text-[#a68e7d]'}`}
+          >
+            <tab.icon size={18} className="mb-1" />
+            <span className="text-[10px]">{tab.label}</span>
+          </button>
+        ))}
+      </nav>
+
+      <main className="max-w-md mx-auto p-5 space-y-6">
+        
+        {activeTab === 'price' && (
+          <div className="space-y-6 animate-in fade-in">
+            {/* 價目卡片 */}
+            <div className="bg-white rounded-[32px] p-7 shadow-sm border border-[#e8d5c8] space-y-8">
+              <section>
+                <h3 className="text-[13px] font-bold border-l-4 border-[#d29b7c] pl-4 mb-4 tracking-widest text-[#5d4b3e]">1. 先選款式</h3>
+                <div className="space-y-3">
+                  {[
+                    { n: '單色', p: 900 }, { n: '貓眼/鏡面', p: 1100 }, { n: '不挑款', p: 1200 }, { n: '設計款', p: 1300 }
+                  ].map((item, idx) => (
+                    <div key={idx} className="flex justify-between items-center border-b border-[#fcfaf9] pb-2.5 text-sm">
+                      <span className="font-medium">{item.n}</span>
+                      <span className="font-bold text-[#d29b7c]">${item.p}</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <section>
+                <h3 className="text-[13px] font-bold border-l-4 border-[#d29b7c] pl-4 mb-4 tracking-widest text-[#5d4b3e]">2. 延甲服務</h3>
+                <div className="flex justify-between items-center text-sm">
+                  <span className="font-medium">延甲 (指)</span>
+                  <span className="font-bold text-[#d29b7c]">$150 / 一指</span>
+                </div>
+              </section>
+
+              <section>
+                <h3 className="text-[13px] font-bold border-l-4 border-[#d29b7c] pl-4 mb-4 tracking-widest text-[#5d4b3e]">3. 卸甲服務</h3>
+                <div className="space-y-3">
+                  {[
+                    { n: '本店卸甲續作', p: 200 }, { n: '他店卸甲續作', p: 300 }, { n: '純卸甲', p: 400 }
+                  ].map((item, idx) => (
+                    <div key={idx} className="flex justify-between items-center border-b border-[#fcfaf9] pb-2.5 text-sm">
+                      <span className="font-medium">{item.n}</span>
+                      <span className="font-bold text-[#d29b7c]">${item.p}</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <section className="bg-[#fcfaf9] p-5 rounded-3xl border border-[#f3eae2]">
+                <h3 className="text-[12px] font-bold flex items-center gap-2 mb-4 text-[#a68e7d]"><PlusCircle size={14}/> 加購項目</h3>
+                <div className="grid grid-cols-2 gap-x-6 gap-y-3 text-[11px]">
+                  {['貓眼 $30/指', '鏡面 $30/指', '法式 $50/指', '手繪 $80/指', '補甲 $100/指'].map(t => (
+                    <div key={t} className="flex justify-between border-b border-[#f3eae2] pb-1">
+                      <span>{t.split(' ')[0]}</span>
+                      <span className="font-bold text-[#d29b7c]">{t.split(' ')[1]}</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
+
+            {/* 1月限定活動 */}
+            <div className="space-y-3 pt-4">
+              <div className="flex items-center gap-2 px-2">
+                <Sparkles size={16} className="text-[#e8a2af]"/>
+                <h2 className="text-[12px] font-bold tracking-widest text-[#a68e7d] uppercase">1月限定活動</h2>
+              </div>
+              <div className="grid grid-cols-1 gap-2.5">
+                {[
+                  { title: "闆娘生日月優惠", desc: "闆娘生日月現折 $100", icon: Cake, color: "bg-[#fff0f3] text-[#e8a2af]" },
+                  { title: "客人生日月禮遇", desc: "客人生日月現折 $100", icon: Gift, color: "bg-[#fff0f3] text-[#e8a2af]" },
+                  { title: "舊客帶新客", desc: "舊客帶新客雙方皆享 $100 優惠", icon: Users, color: "bg-[#f2f6ff] text-[#8ba8e8]" }
+                ].map((act, i) => (
+                  <div key={i} className={`${act.color.split(' ')[0]} p-4 rounded-3xl border border-white/50 flex items-center gap-4 shadow-sm`}>
+                    <div className="bg-white/80 p-2.5 rounded-2xl shadow-sm">
+                      <act.icon size={20} className={act.color.split(' ')[1]}/>
+                    </div>
+                    <div>
+                      <h3 className="text-[12px] font-bold text-[#5d4b3e]">{act.title}</h3>
+                      <p className="text-[10px] opacity-70 mt-0.5">{act.desc}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'notice' && (
+            <div className="animate-in fade-in space-y-6">
+              <div className="bg-white rounded-[32px] p-7 shadow-sm border border-[#e8d5c8] space-y-6">
+                <div>
+                  <h2 className="text-[13px] font-bold border-l-4 border-[#d29b7c] pl-4 mb-4 tracking-widest uppercase">預約流程 STEP</h2>
+                  <div className="space-y-3 text-[12px]">
+                    {['填寫此預約服務表單', `私訊官方 LINE (${LINE_ID})`, '24 小時內匯付訂金 $500', '收到核對成功訊息即完成'].map((s, i) => (
+                      <div key={i} className="flex gap-3 items-center">
+                        <span className="bg-[#f8f5f2] w-6 h-6 flex items-center justify-center rounded-full text-[10px] shrink-0 border border-[#e8d5c8]">{i+1}</span>
+                        <span>{s}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="bg-[#fff0f3] p-5 rounded-3xl border border-[#f0c2cc] space-y-3">
+                  <h3 className="text-[13px] font-bold text-[#c07b89] flex items-center gap-2"><Sparkles size={16}/> 訂金政策</h3>
+                  <div className="text-[11px] text-[#8a6068] leading-relaxed space-y-2">
+                    <p>• 新客預約需先支付訂金，<strong>當天可全額折抵</strong> 💅</p>
+                    <p>• 3 天前取消：可保留訂金改期一次</p>
+                    <p>• 2 天內取消或未到：<strong>訂金恕不退還</strong></p>
+                    <p>• 若為闆娘端原因：訂金無條件全額退還 🤍</p>
+                  </div>
+                </div>
+                
+                <div className="space-y-4 pt-2">
+                  <h3 className="text-[12px] font-bold text-[#5d4b3e] flex items-center gap-2 border-b border-[#f3eae2] pb-2"><AlertCircle size={16} className="text-orange-400"/> 特殊情況處理</h3>
+                  <div className="grid grid-cols-1 gap-4">
+                    <div className="bg-[#f8fcf8] p-4 rounded-2xl border border-[#e8f3e8]">
+                      <p className="text-[11px] font-bold text-[#5e7a5e] mb-2">✅ 可協助改期之情況：</p>
+                      <ul className="text-[10px] text-[#7a8a7a] space-y-1 list-disc pl-4">
+                        <li>身體突發不適（需提前告知）</li>
+                        <li>家庭緊急狀況</li>
+                        <li>重大交通或天氣突發（如颱風）</li>
+                      </ul>
+                    </div>
+                    <div className="bg-[#fff8f8] p-4 rounded-2xl border border-[#f3e8e8]">
+                      <p className="text-[11px] font-bold text-[#7a5e5e] mb-2">❌ 恕不退費之情況：</p>
+                      <ul className="text-[10px] text-[#8a7a7a] space-y-1 list-disc pl-4">
+                        <li>忘記時間、睡過頭</li>
+                        <li>臨時有其他行程</li>
+                        <li>當日才告知無法前來</li>
+                        <li>未到 (No-show)</li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="text-center pt-4 border-t border-[#f3eae2]">
+                  <p className="text-[11px] text-[#a68e7d]">第一次來有任何問題都可以問我 🫶</p>
+                  <p className="text-[11px] font-bold text-[#d29b7c] mt-1">付款方式：現金、銀行轉帳</p>
+                </div>
+              </div>
+
+              {/* FAQ */}
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 px-2 mb-3">
+                  <HelpCircle size={16} className="text-[#a68e7d]"/>
+                  <h2 className="text-[12px] font-bold tracking-widest text-[#a68e7d] uppercase">常見問題 FAQ</h2>
+                </div>
+                {faqs.map((faq, idx) => (
+                  <div key={idx} className="bg-white rounded-2xl border border-[#e8d5c8] shadow-sm overflow-hidden">
+                    <button onClick={() => setOpenFaq(openFaq === idx ? null : idx)} className="w-full px-5 py-4 flex justify-between items-center text-left">
+                      <span className="text-[11px] font-bold text-[#5d4b3e]">{faq.q}</span>
+                      <ChevronDown size={14} className={openFaq === idx ? 'rotate-180 transition-transform text-[#d29b7c]' : 'text-[#e8d5c8]'}/>
+                    </button>
+                    {openFaq === idx && (
+                      <div className="px-5 pb-5 text-[11px] text-[#a68e7d] border-t border-[#f3eae2] pt-3 leading-relaxed animate-in slide-in-from-top-2">
+                        {faq.a}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+        )}
+
+        {activeTab === 'booking' && (
+          <div className="space-y-5 animate-in fade-in">
+            <div className="bg-white rounded-[40px] p-8 shadow-sm border border-[#e8d5c8]">
+              <h2 className="text-[13px] font-bold mb-8 text-center tracking-[0.3em] text-[#5d4b3e] uppercase">Appointment</h2>
+              
+              {submitStatus === 'success' ? (
+                <div className="space-y-6 py-4 text-center">
+                  <div className="w-16 h-16 bg-[#f8fcf8] rounded-full flex items-center justify-center mx-auto border border-[#e8f3e8]">
+                    <CheckCircle2 className="text-green-500" size={32}/>
+                  </div>
+                  <div className="space-y-2">
+                    <p className="text-sm font-bold text-[#5d4b3e]">預約表單已送出！</p>
+                    <p className="text-[11px] text-[#a68e7d] leading-relaxed px-4">請主動私訊官方 LINE 告知預約大名，核對訂金後即完成預約。</p>
+                  </div>
+                  <div className="bg-[#f8f5f2] p-5 rounded-2xl border border-[#e8d5c8] flex flex-col items-center gap-1">
+                    <span className="text-[#a68e7d] text-[10px]">官方 LINE ID</span>
+                    <strong className="text-[16px] text-[#d29b7c] tracking-wider">{LINE_ID}</strong>
+                  </div>
+                  <button onClick={() => setSubmitStatus('idle')} className="text-[10px] text-[#a68e7d] underline block mx-auto mt-4">填寫另一份預約</button>
+                </div>
+              ) : (
+                <form onSubmit={handleSubmitData} className="space-y-4">
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[#a68e7d] ml-4 font-bold">您的姓名</label>
+                    <input value={name} onChange={e => setName(e.target.value)} type="text" className="w-full h-14 p-4 rounded-2xl bg-[#f8f5f2] border-none text-[13px] text-center focus:ring-1 ring-[#d29b7c]" placeholder="請輸入姓名" />
+                  </div>
+                  
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[#a68e7d] ml-4 font-bold">預約日期</label>
+                    <input value={selectedDay} onChange={e => {setSelectedDay(e.target.value); setSelectedTime('');}} type="date" className="w-full h-14 p-4 rounded-2xl bg-[#f8f5f2] border-none text-[13px] text-center appearance-none focus:ring-1 ring-[#d29b7c]" />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[#a68e7d] ml-4 font-bold">預約時段</label>
+                    <div className="relative">
+                      <select disabled={!selectedDay} value={selectedTime} onChange={e => setSelectedTime(e.target.value)} style={{ textAlignLast: 'center' }} className="w-full h-14 p-4 rounded-2xl bg-[#f8f5f2] border-none text-[13px] text-center appearance-none focus:ring-1 ring-[#d29b7c]">
+                        <option value="">{selectedDay ? (getTimeOptions().length > 0 ? '請選擇時段' : '當日無時段或休假') : '請先選擇日期'}</option>
+                        {getTimeOptions().map(t => <option key={t} value={t}>{t}</option>)}
+                      </select>
+                      <ChevronDown className="absolute right-5 top-1/2 -translate-y-1/2 opacity-30" size={16} />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[#a68e7d] ml-4 font-bold">款式選擇</label>
+                    <div className="relative">
+                      <select value={service} onChange={e => setService(e.target.value)} style={{ textAlignLast: 'center' }} className="w-full h-14 p-4 rounded-2xl bg-[#f8f5f2] border-none text-[13px] text-center appearance-none focus:ring-1 ring-[#d29b7c]">
+                        <option value="">請選擇款式</option>
+                        <option value="單色">單色 $900</option>
+                        <option value="貓眼/鏡面">貓眼/鏡面 $1100</option>
+                        <option value="不挑款">不挑款 $1200</option>
+                        <option value="設計款">設計款 $1300</option>
+                      </select>
+                      <ChevronDown className="absolute right-5 top-1/2 -translate-y-1/2 opacity-30" size={16} />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[#a68e7d] ml-4 font-bold">卸甲服務</label>
+                    <div className="relative">
+                      <select value={removalService} onChange={e => setRemovalService(e.target.value)} style={{ textAlignLast: 'center' }} className="w-full h-14 p-4 rounded-2xl bg-[#f8f5f2] border-none text-[13px] text-center appearance-none focus:ring-1 ring-[#d29b7c]">
+                        <option value="">請選擇卸甲選項</option>
+                        <option value="不需卸甲">不需卸甲</option>
+                        <option value="本店卸甲續作">本店卸甲續作 (+$200)</option>
+                        <option value="他店卸甲續作">他店卸甲續作 (+$300)</option>
+                        <option value="純卸甲">純卸甲 (+$400)</option>
+                      </select>
+                      <ChevronDown className="absolute right-5 top-1/2 -translate-y-1/2 opacity-30" size={16} />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[#a68e7d] ml-4 font-bold">加購延甲 (指)</label>
+                    <div className="relative">
+                      <select value={extendingNails} onChange={e => setExtendingNails(e.target.value)} style={{ textAlignLast: 'center' }} className="w-full h-14 p-4 rounded-2xl bg-[#f8f5f2] border-none text-[13px] text-center appearance-none focus:ring-1 ring-[#d29b7c]">
+                        <option value="0">不需要延甲</option>
+                        {[1,2,3,4,5,6,7,8,9,10].map(n => <option key={n} value={n}>{n} 指 (+$150/指)</option>)}
+                      </select>
+                      <ChevronDown className="absolute right-5 top-1/2 -translate-y-1/2 opacity-30" size={16} />
+                    </div>
+                  </div>
+
+                  <div className="bg-[#fff0f3] p-4 rounded-3xl flex items-center justify-between border border-[#f0c2cc] mt-2 shadow-sm">
+                    <span className="text-[12px] flex items-center gap-2 font-bold text-[#c07b89]"><Cake size={16}/> 當月壽星折 $100</span>
+                    <div className="flex bg-[#f8f5f2] rounded-2xl p-1 border border-[#f0c2cc]/30">
+                      <button type="button" onClick={() => setIsBirthday('yes')} className={`px-4 py-2 text-[11px] rounded-xl transition-all ${isBirthday === 'yes' ? 'bg-[#e8a2af] text-white shadow-sm' : 'text-[#a68e7d]'}`}>是</button>
+                      <button type="button" onClick={() => setIsBirthday('no')} className={`px-4 py-2 text-[11px] rounded-xl transition-all ${isBirthday === 'no' ? 'bg-[#5d4b3e] text-white shadow-sm' : 'text-[#a68e7d]'}`}>否</button>
+                    </div>
+                  </div>
+
+                  <div className="pt-2">
+                    {formError && (
+                      <div className="bg-red-50 text-red-500 text-[11px] font-bold p-3.5 rounded-2xl mb-4 flex items-center gap-2 border border-red-100 animate-bounce">
+                        <AlertCircle size={14}/> {formError}
+                      </div>
+                    )}
+                    <button type="submit" disabled={isSubmitting} className="w-full bg-[#5d4b3e] text-white h-16 rounded-[28px] font-bold text-[13px] shadow-lg active:scale-[0.98] transition-all flex items-center justify-center gap-2">
+                      {isSubmitting ? '正在送出...' : '送出預約表單'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            {user && appointments.filter(a => a.userId === user.uid).length > 0 && (
+              <div className="bg-white rounded-[32px] p-6 shadow-sm border border-[#e8d5c8] mt-4">
+                <h3 className="text-[12px] font-bold mb-4 flex items-center gap-2 text-[#d29b7c]"><Clock size={16}/> 我的預約記錄</h3>
+                <div className="space-y-3">
+                  {appointments.filter(a => a.userId === user.uid).sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt)).map(a => (
+                    <div key={a.id} className="bg-[#fcfaf9] p-3 rounded-2xl border border-[#f3eae2] flex justify-between items-center">
+                      <div>
+                        <p className="text-[11px] font-bold text-[#5d4b3e]">{a.date} {a.time}</p>
+                        <p className="text-[10px] text-[#a68e7d]">{a.service} {parseInt(a.extendingNails) > 0 && `(延甲${a.extendingNails}指)`}</p>
+                      </div>
+                      <span className={`text-[9px] px-2.5 py-1 rounded-full font-bold ${a.status === 'confirmed' ? 'bg-[#e8f3e8] text-[#5e7a5e]' : 'bg-[#fff8e6] text-[#b08d57]'}`}>
+                        {a.status === 'confirmed' ? '預約成功' : '核對中'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'admin' && (
+          <div className="animate-in fade-in pb-10">
+            {!isAdminAuthenticated ? (
+              <div className="bg-white p-12 rounded-[40px] text-center shadow-lg border border-[#e8d5c8]">
+                <Lock className="text-[#a68e7d] mx-auto mb-6" size={28}/>
+                <h2 className="text-sm font-bold mb-8 text-[#5d4b3e] tracking-widest">ADMIN LOGIN</h2>
+                <form onSubmit={(e) => { e.preventDefault(); if(adminPasswordInput === ADMIN_SECRET) setIsAdminAuthenticated(true); else alert('密碼錯誤'); }} className="space-y-4">
+                  <input value={adminPasswordInput} onChange={e => setAdminPasswordInput(e.target.value)} type="password" placeholder="輸入管理密碼" className="w-full h-14 rounded-2xl bg-[#f8f5f2] border-none text-center text-xl tracking-[0.5em] focus:ring-1 ring-[#d29b7c]" />
+                  <button className="w-full bg-[#5d4b3e] text-white h-14 rounded-2xl text-[12px] font-bold">登入後台</button>
+                </form>
+              </div>
+            ) : (
+              <div className="space-y-8">
+                <div className="bg-white p-6 rounded-[32px] shadow-sm border border-[#e8d5c8] space-y-4">
+                  <div className="flex items-center gap-2 border-b border-[#f3eae2] pb-3 mb-2">
+                    <Calendar size={18} className="text-[#d29b7c]"/>
+                    <h2 className="text-sm font-bold text-[#5d4b3e]">休假 & 預約預覽</h2>
+                  </div>
+                  {renderAdminCalendar()}
+                </div>
+
+                <div className="space-y-4">
+                  <div className="flex justify-between items-center px-2">
+                      <h2 className="text-sm font-bold text-[#5d4b3e]">全部預約清單</h2>
+                      <button onClick={() => setIsAdminAuthenticated(false)} className="text-[10px] text-[#c78b8b] font-bold border border-[#c78b8b] px-3 py-1 rounded-full">登出</button>
+                  </div>
+                  <div className="space-y-4">
+                    {appointments.sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt)).map(a => (
+                      <div key={a.id} className="bg-white p-6 rounded-3xl shadow-sm border border-[#e8d5c8] space-y-4">
+                        <div className="flex justify-between items-start">
+                          <div className="space-y-1">
+                            <p className="text-sm font-bold text-[#5d4b3e] flex items-center gap-2"><User size={14}/> {a.userName} {a.isBirthday === 'yes' && '🎂'}</p>
+                            <p className="text-[#a68e7d] text-[11px]">{a.date} | {a.time}</p>
+                            <p className="text-[11px] font-bold text-[#d29b7c]">{a.service} ({a.removal}) {parseInt(a.extendingNails) > 0 && `| 延甲${a.extendingNails}指`}</p>
+                          </div>
+                          <button onClick={async () => { if(window.confirm('確定刪除此筆預約？')) await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'appointments', a.id)) }} className="text-[#e8d5c8] hover:text-[#c78b8b] p-1 transition-colors"><Trash2 size={18}/></button>
+                        </div>
+                        <div className="flex gap-2">
+                           <button onClick={() => updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'appointments', a.id), {status:'confirmed'})} className={`flex-1 text-[11px] py-3 rounded-xl font-bold ${a.status === 'confirmed' ? 'bg-[#7d8c7d] text-white shadow-inner' : 'bg-[#f8f5f2] text-[#a68e7d]'}`}>已核對</button>
+                           <button onClick={() => updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'appointments', a.id), {status:'pending'})} className={`flex-1 text-[11px] py-3 rounded-xl font-bold ${a.status === 'pending' ? 'bg-[#d29b7c] text-white shadow-inner' : 'bg-[#f8f5f2] text-[#a68e7d]'}`}>待核對</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      <footer className="fixed bottom-0 left-0 right-0 p-6 bg-white/80 backdrop-blur-md text-center border-t border-[#e8d5c8] z-30">
+        <p className="text-[9px] tracking-[0.5em] text-[#a68e7d] font-bold uppercase">MILKTEA.LADY_NAIL</p>
+      </footer>
+    </div>
+  );
+};
+
+const faqs = [
+  { q: "1. 為什麼需預先支付訂金？", a: "因為美甲是「一對一保留時段」服務。為了避免臨時取消造成空檔，會收訂金，當天可全額折抵。💅" },
+  { q: "2. 施作時間大約多久？", a: "單色約 1.5 小時，設計款約 2-2.5 小時。若有卸甲需加 30-60 分鐘。" },
+  { q: "3. 預約後可以更改時間嗎？", a: "預約 3 天前告知可保留訂金改期一次。2 天內告知則訂金恕不退還。" },
+  { q: "4. 指甲凝膠可以維持多久？", a: "平均可維持 3-4 週。建議不要超過一個月，避免指甲過長跑水氣。" }
+];
+
+export default App;
